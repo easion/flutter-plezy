@@ -1,7 +1,7 @@
-From e77a079ae341c2f0252fa4759260190a70c38c83 Mon Sep 17 00:00:00 2001
+From e622ea6ac0fae1634f42c2e2e0f4bb56f11a5570 Mon Sep 17 00:00:00 2001
 From: edde746 <86283021+edde746@users.noreply.github.com>
 Date: Sat, 13 Jun 2026 02:12:04 +0200
-Subject: [PATCH 1/2] windows: fall back to newest installed Windows SDK when
+Subject: [PATCH 1/4] windows: fall back to newest installed Windows SDK when
  pinned SDK is missing
 
 Local DEPOT_TOOLS_WIN_TOOLCHAIN=0 builds hard-require the CI-pinned SDK

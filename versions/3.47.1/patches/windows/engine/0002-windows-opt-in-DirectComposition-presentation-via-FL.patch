@@ -1,7 +1,7 @@
-From 6cd3b4e71857f7bbee90fdbd9ce0f200c9075c35 Mon Sep 17 00:00:00 2001
+From 3ab559892cbd649e23fba757e1b968a4257d0882 Mon Sep 17 00:00:00 2001
 From: edde746 <86283021+edde746@users.noreply.github.com>
 Date: Sat, 13 Jun 2026 02:12:05 +0200
-Subject: [PATCH 2/2] windows: opt-in DirectComposition presentation via
+Subject: [PATCH 2/4] windows: opt-in DirectComposition presentation via
  FLUTTER_WINDOWS_DCOMP
 
 When the FLUTTER_WINDOWS_DCOMP environment variable is set, create the

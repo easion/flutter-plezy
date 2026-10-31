@@ -1,7 +1,7 @@
 From a2f28124b40b7d1ea0af77e1fc46687b17b64306 Mon Sep 17 00:00:00 2001
 From: edde746 <86283021+edde746@users.noreply.github.com>
 Date: Fri, 18 Sep 2026 07:14:00 +0200
-Subject: [PATCH 3/3] windows: heal resize synchronization wedge
+Subject: [PATCH 3/4] windows: heal resize synchronization wedge
  (flutter/flutter#159630)
 
 If the window is resized between surface creation and the first frame -
