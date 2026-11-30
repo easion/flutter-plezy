@@ -56,6 +56,16 @@ Requirements: Visual Studio 2022 with C++ workload, Windows 10/11 SDK with Debug
 
 tvOS device debug builds crash at Dart VM init (tvOS blocks RX mprotect) — develop on the sim; ship release.
 
+
+## Respace for flutter-tvos engine_artifacts
+python3 replace_tvos_engine.py \
+    out/packages/flutter-tvos-3.47.1.tar.gz
+
+python3 replace_tvos_engine.py \
+    out/packages/flutter-tvos-3.47.1.tar.gz \
+    --apply
+
+flutter-tvos precache --force
 ## Maintenance
 
 See [CLAUDE.md](CLAUDE.md) for the rules around editing patches, bumping Flutter versions, and the pile of gotchas that landed the current patch series.

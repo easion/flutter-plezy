@@ -1,0 +1,13 @@
+diff --git a/engine/src/build/config/mac/BUILD.gn b/engine/src/build/config/mac/BUILD.gn
+index b679282e..271dc450 100644
+--- a/engine/src/build/config/mac/BUILD.gn
++++ b/engine/src/build/config/mac/BUILD.gn
+@@ -14,6 +14,8 @@ config("mac_dynamic_flags") {
+     "-Wl,-search_paths_first",
+     "-L.",
+ 
++   "--ld-path=/usr/bin/ld",
++
+     # Path for loading shared libraries for unbundled binaries.
+     "-Wl,-rpath,@loader_path/.",
+     "-Wl,-rpath,/usr/local/lib/.",
