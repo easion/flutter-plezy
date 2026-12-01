@@ -1,0 +1,190 @@
+diff --git a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterTextInputPlugin.mm b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterTextInputPlugin.mm
+index 77cdc97f..09a5a605 100644
+--- a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterTextInputPlugin.mm
++++ b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterTextInputPlugin.mm
+@@ -62,6 +62,11 @@
+     @"TextInput.onPointerMoveForInteractiveKeyboard";
+ static NSString* const kOnInteractiveKeyboardPointerUpMethod =
+     @"TextInput.onPointerUpForInteractiveKeyboard";
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++static NSString* const kSetTvosFieldContextMethod = @"TextInput.setTvosFieldContext";
++static NSString* const kTvosFieldLabelKey = @"label";
++static NSString* const kTvosFieldPlaceholderKey = @"placeholder";
++#endif
+ 
+ #pragma mark - TextInputConfiguration Field Names
+ static NSString* const kSecureTextEntry = @"obscureText";
+@@ -832,6 +837,9 @@ @interface FlutterTextInputView ()
+ // UIKit presentation (usually the previous keyboard session dismissing)
+ // to finish.
+ @property(nonatomic, readonly) BOOL tvosDeferredFirstResponderPending;
++@property(nonatomic, copy) NSString* tvosFieldLabel;
++@property(nonatomic, copy) NSString* tvosFieldPlaceholder;
++- (void)setTvosFieldLabel:(NSString*)label placeholder:(NSString*)placeholder;
+ - (void)syncTvosTextInputProxy;
+ - (void)tvosTextInputProxyDidBeginEditing;
+ - (void)tvosTextInputProxyDidChange;
+@@ -912,6 +920,8 @@ @implementation FlutterTextInputView {
+ #if defined(TARGET_OS_TV) && TARGET_OS_TV
+   FlutterTvosTextInputProxy* _tvosTextInputProxy;
+   BOOL _syncingTvosTextInputProxy;
++  UIView* _tvosFieldHeaderView;
++  UILabel* _tvosFieldHeaderLabel;
+   // Increments on every becomeFirstResponder/resignFirstResponder so a
+   // deferred first-responder take scheduled for an older call fires as a
+   // no-op instead of resurrecting a session the framework has moved past.
+@@ -1002,6 +1012,78 @@ - (NSRange)tvosRangeFromTextRange:(UITextRange*)range {
+                       forText:_tvosTextInputProxy.text ?: @""];
+ }
+ 
++- (void)setTvosFieldLabel:(NSString*)label placeholder:(NSString*)placeholder {
++  self.tvosFieldLabel = label;
++  self.tvosFieldPlaceholder = placeholder;
++  [self syncTvosTextInputProxy];
++}
++
++- (void)updateTvosFieldPrompt {
++  NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
++  NSString* label = [self.tvosFieldLabel stringByTrimmingCharactersInSet:ws];
++  NSString* placeholder = [self.tvosFieldPlaceholder stringByTrimmingCharactersInSet:ws];
++
++  NSString* proxyPlaceholder = nil;
++  if (label.length > 0 && placeholder.length > 0 && ![label isEqualToString:placeholder]) {
++    proxyPlaceholder = [NSString stringWithFormat:@"%@ · %@", label, placeholder];
++  } else if (placeholder.length > 0) {
++    proxyPlaceholder = placeholder;
++  } else if (label.length > 0) {
++    proxyPlaceholder = label;
++  }
++  if (![_tvosTextInputProxy.placeholder isEqualToString:proxyPlaceholder] &&
++      (_tvosTextInputProxy.placeholder != nil || proxyPlaceholder != nil)) {
++    _tvosTextInputProxy.placeholder = proxyPlaceholder;
++  }
++
++  NSString* headerText = label.length > 0 ? label : placeholder;
++  BOOL accessoryChanged = NO;
++  if (headerText.length > 0) {
++    if (_tvosFieldHeaderView == nil) {
++      CGFloat width = UIScreen.mainScreen.bounds.size.width;
++      if (width <= 0) {
++        width = 1920.0;
++      }
++      UIView* container = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 76.0)];
++      container.backgroundColor = UIColor.clearColor;
++      container.autoresizingMask = UIViewAutoresizingFlexibleWidth;
++
++      UILabel* titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
++      titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
++      titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
++      titleLabel.textColor = UIColor.labelColor;
++      titleLabel.textAlignment = NSTextAlignmentCenter;
++      titleLabel.numberOfLines = 1;
++      titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
++      [container addSubview:titleLabel];
++
++      [NSLayoutConstraint activateConstraints:@[
++        [titleLabel.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:90.0],
++        [titleLabel.trailingAnchor constraintEqualToAnchor:container.trailingAnchor
++                                                  constant:-90.0],
++        [titleLabel.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
++      ]];
++
++      _tvosFieldHeaderView = container;
++      _tvosFieldHeaderLabel = titleLabel;
++    }
++    if (![_tvosFieldHeaderLabel.text isEqualToString:headerText]) {
++      _tvosFieldHeaderLabel.text = headerText;
++    }
++    if (_tvosTextInputProxy.inputAccessoryView != _tvosFieldHeaderView) {
++      _tvosTextInputProxy.inputAccessoryView = _tvosFieldHeaderView;
++      accessoryChanged = YES;
++    }
++  } else if (_tvosTextInputProxy.inputAccessoryView != nil) {
++    _tvosTextInputProxy.inputAccessoryView = nil;
++    accessoryChanged = YES;
++  }
++
++  if (accessoryChanged && _tvosTextInputProxy.isFirstResponder) {
++    [_tvosTextInputProxy reloadInputViews];
++  }
++}
++
+ - (void)syncTvosTextInputProxy {
+   if (_syncingTvosTextInputProxy) {
+     return;
+@@ -1019,6 +1101,7 @@ - (void)syncTvosTextInputProxy {
+   _tvosTextInputProxy.smartQuotesType = self.smartQuotesType;
+   _tvosTextInputProxy.textContentType = self.textContentType;
+   _tvosTextInputProxy.secureTextEntry = self.secureTextEntry;
++  [self updateTvosFieldPrompt];
+ 
+   NSString* text = [NSString stringWithString:self.text];
+   if (![_tvosTextInputProxy.text isEqualToString:text]) {
+@@ -2891,6 +2974,10 @@ @implementation FlutterTextInputPlugin {
+   NSTimer* _enableFlutterTextInputViewAccessibilityTimer;
+   BOOL _pendingInputViewRemoval;
+   BOOL _pendingAutofillRemoval;
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++  NSString* _tvosFieldLabel;
++  NSString* _tvosFieldPlaceholder;
++#endif
+ }
+ 
+ - (instancetype)initWithDelegate:(id<FlutterTextInputDelegate>)textInputDelegate {
+@@ -2997,6 +3084,11 @@ - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
+     CGFloat pointerY = (CGFloat)[args[@"pointerY"] doubleValue];
+     [self handlePointerUp:pointerY];
+     result(nil);
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++  } else if ([method isEqualToString:kSetTvosFieldContextMethod]) {
++    [self setTvosFieldContext:args];
++    result(nil);
++#endif
+   } else {
+     result(FlutterMethodNotImplemented);
+   }
+@@ -3214,11 +3306,34 @@ - (void)setTvosNativeTextInputActive:(BOOL)active {
+   FlutterViewController* viewController = (FlutterViewController*)self.viewController;
+   viewController.tvosNativeTextInputActive = active;
+ }
++
++- (void)setTvosFieldContext:(id)arguments {
++  NSString* label = nil;
++  NSString* placeholder = nil;
++  if ([arguments isKindOfClass:[NSDictionary class]]) {
++    id rawLabel = arguments[kTvosFieldLabelKey];
++    id rawPlaceholder = arguments[kTvosFieldPlaceholderKey];
++    if ([rawLabel isKindOfClass:[NSString class]]) {
++      label = [(NSString*)rawLabel copy];
++    }
++    if ([rawPlaceholder isKindOfClass:[NSString class]]) {
++      placeholder = [(NSString*)rawPlaceholder copy];
++    }
++  }
++  _tvosFieldLabel = label;
++  _tvosFieldPlaceholder = placeholder;
++  if (_activeView != nil) {
++    [_activeView setTvosFieldLabel:_tvosFieldLabel placeholder:_tvosFieldPlaceholder];
++  }
++}
+ #endif
+ 
+ - (void)showTextInput {
+   _activeView.viewResponder = _viewResponder;
+   [self addToInputParentViewIfNeeded:_activeView];
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++  [_activeView setTvosFieldLabel:_tvosFieldLabel placeholder:_tvosFieldPlaceholder];
++#endif
+   [_activeView becomeFirstResponder];
+ }
+ 
+@@ -3309,6 +3424,9 @@ - (void)setTextInputClient:(int)client withConfiguration:(NSDictionary*)configur
+       break;
+   }
+   [_activeView setTextInputClient:client];
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++  [_activeView setTvosFieldLabel:_tvosFieldLabel placeholder:_tvosFieldPlaceholder];
++#endif
+   [_activeView reloadInputViews];
+ 
+   // Clean up views that no longer need to be in the view hierarchy, according to
