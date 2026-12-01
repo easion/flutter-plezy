@@ -1,0 +1,472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: easion <easion@gmail.com>
+Date: Tue, 1 Dec 2026 16:38:00 +0800
+Subject: [PATCH] tvos: route media remote keys through keydata
+
+Route Siri Remote Play/Pause, PageUp/PageDown, and MPRemoteCommandCenter
+media commands through the modern Flutter keydata + keyevent path so
+HardwareKeyboard and Focus.onKeyEvent receive mediaPlayPause/mediaPlay/mediaPause.
+
+diff --git a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewController.mm b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewController.mm
+index 7d38b781..aa28d5ff 100644
+--- a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewController.mm
++++ b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewController.mm
+@@ -97,10 +97,18 @@ @interface FlutterViewController () <FlutterBinaryMessenger,
+ @property(nonatomic, strong) NSTimer* synthesizedRepeatTimer;
+ @property(nonatomic, strong) NSNumber* synthesizedRepeatPhysicalKey;
+ @property(nonatomic, assign) uint64_t synthesizedRepeatLogicalKey;
++// 记录最近一次 UIPressTypePlayPause 路由时间，避免与 MPRemoteCommandCenter 重复触发播放/暂停。
++@property(nonatomic, assign) NSTimeInterval lastPlayPausePressTimestamp;
+ - (BOOL)synthesizeRemotePressType:(UIPressType)pressType
+                         eventType:(FlutterKeyEventType)type
+                          physical:(uint64_t)physical
+                           logical:(uint64_t)logical API_AVAILABLE(tvos(13.4));
++- (void)sendMediaRemoteCommandKeyWithPhysical:(uint64_t)physical
++                                      logical:(uint64_t)logical
++                                         type:(FlutterKeyEventType)type API_AVAILABLE(tvos(13.4));
++- (void)sendMediaRemoteCommandTapWithPhysical:(uint64_t)physical
++                                      logical:(uint64_t)logical
++                              dedupePlayPause:(BOOL)dedupePlayPause API_AVAILABLE(tvos(13.4));
+ - (FlutterTvosPressRoute)tvosRoutePress:(UIPress*)press API_AVAILABLE(tvos(13.4));
+ - (BOOL)tvosHandlePressFromUIEvent:(UIPress*)press API_AVAILABLE(tvos(13.4));
+ - (void)sendGamepadTouchesWithType:(NSString*)type x:(float)x y:(float)y;
+@@ -1091,6 +1099,21 @@ - (BOOL)physicalLogicalForPressType:(UIPressType)pressType
+       *outPhysical = 0x00070029ULL;  // Keyboard ESCAPE
+       *outLogical = 0x10000001BULL;  // LogicalKeyboardKey.escape
+       return YES;
++    case UIPressTypePlayPause:
++      *outPhysical = 0x000c00cdULL;    // PhysicalKeyboardKey.mediaPlayPause
++      *outLogical = 0x00100000a05ULL;  // LogicalKeyboardKey.mediaPlayPause
++      return YES;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunguarded-availability-new"
++    case UIPressTypePageUp:
++      *outPhysical = 0x0007004bULL;    // PhysicalKeyboardKey.pageUp
++      *outLogical = 0x00100000308ULL;  // LogicalKeyboardKey.pageUp
++      return YES;
++    case UIPressTypePageDown:
++      *outPhysical = 0x0007004eULL;    // PhysicalKeyboardKey.pageDown
++      *outLogical = 0x00100000307ULL;  // LogicalKeyboardKey.pageDown
++      return YES;
++#pragma clang diagnostic pop
+     default:
+       return NO;
+   }
+@@ -1173,12 +1196,18 @@ - (BOOL)remotePhysicalLogicalForPress:(UIPress*)press
+       return YES;
+     }
+ 
+-    // Select is special on tvOS: a long-press Select release can surface with
+-    // a UIKey-like payload and fall through as a raw enter/control key. The
+-    // UIPress.type remains authoritative for the center/select button, and
+-    // keyboard Enter has the same activation semantic on tvOS, so route it
+-    // through the synthesized Select path instead of the generic iOS key path.
+-    return press.type == UIPressTypeSelect;
++    // Select、Play/Pause 与 PageUp/PageDown 在 tvOS 遥控器上均以 UIPress.type 为权威语义，
++    // 即使携带了 UIKey 负载也统一走合成遥控键路径，避免落入未映射的通用 iOS 键盘路径。
++    if (press.type == UIPressTypeSelect || press.type == UIPressTypePlayPause) {
++      return YES;
++    }
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunguarded-availability-new"
++    if (press.type == UIPressTypePageUp || press.type == UIPressTypePageDown) {
++      return YES;
++    }
++#pragma clang diagnostic pop
++    return NO;
+   }
+   return NO;
+ }
+@@ -1243,6 +1272,9 @@ - (FlutterTvosPressRoute)tvosRoutePress:(UIPress*)press API_AVAILABLE(tvos(13.4)
+           [self.systemOwnedRemotePressKeys addObject:key];
+           return FlutterTvosPressRouteSystem;
+         }
++        if (press.type == UIPressTypePlayPause) {
++          self.lastPlayPausePressTimestamp = [[NSProcessInfo processInfo] systemUptime];
++        }
+         [self synthesizeRemotePressType:press.type
+                               eventType:kFlutterKeyEventTypeDown
+                                physical:physical
+@@ -1254,6 +1286,9 @@ - (FlutterTvosPressRoute)tvosRoutePress:(UIPress*)press API_AVAILABLE(tvos(13.4)
+       case UIPressPhaseEnded:
+       case UIPressPhaseCancelled:
+         if (engineOwned) {
++          if (press.type == UIPressTypePlayPause) {
++            self.lastPlayPausePressTimestamp = [[NSProcessInfo processInfo] systemUptime];
++          }
+           [self synthesizeRemotePressType:press.type
+                                 eventType:kFlutterKeyEventTypeUp
+                                  physical:physical
+@@ -1278,43 +1313,55 @@ - (BOOL)tvosHandlePressFromUIEvent:(UIPress*)press API_AVAILABLE(tvos(13.4)) {
+   return [self tvosRoutePress:press] == FlutterTvosPressRouteEngine;
+ }
+ 
+-- (void)sendTap:(int)keyCode withType:(NSString*)keyMapType ofType:(NSString*)type {
+-  NSMutableDictionary* keyMessage = [@{
+-    @"keymap" : keyMapType,
+-    @"type" : type,
+-    @"keyCode" : @(keyCode),
+-    @"modifiers" : @(0),
+-  } mutableCopy];
+-  [self.keyEventChannel sendMessage:keyMessage];
+-}
+-- (void)handleTap:(UITapGestureRecognizer*)recognizer
+-         withType:(NSString*)keyMapType
+-          keyType:(int)key {
+-  if (recognizer.state == UIGestureRecognizerStateBegan) {
+-    [self sendTap:key withType:keyMapType ofType:@"keydown"];
+-  } else if (recognizer.state == UIGestureRecognizerStateEnded) {
+-    [self sendTap:key withType:keyMapType ofType:@"keyup"];
++// 通过现代 keydata + 旧 keyevent 双通道派发 MPRemoteCommandCenter 媒体控制按键，
++// 避免在 keyDataThenRawKeyData 模式下被 Flutter KeyEventManager 丢弃。
++- (void)sendMediaRemoteCommandKeyWithPhysical:(uint64_t)physical
++                                      logical:(uint64_t)logical
++                                         type:(FlutterKeyEventType)type API_AVAILABLE(tvos(13.4)) {
++  __weak FlutterViewController* weakSelf = self;
++  void (^dispatchBlock)(void) = ^{
++    FlutterViewController* strongSelf = weakSelf;
++    if (!strongSelf || [strongSelf tvosSystemKeyboardOwnsInput]) {
++      return;
++    }
++    [strongSelf sendRemoteKeyEventOfType:type physical:physical logical:logical];
++  };
++  if ([NSThread isMainThread]) {
++    dispatchBlock();
++  } else {
++    dispatch_async(dispatch_get_main_queue(), dispatchBlock);
+   }
+ }
+-- (void)handlePlayPauseTap:(UITapGestureRecognizer*)recognizer {
+-  // No such key on macOS so we fake android
+-  [self handleTap:recognizer withType:@"android" keyType:0x55];
+-}
+-- (void)handlePageUpTap:(UITapGestureRecognizer*)recognizer API_AVAILABLE(tvos(14.3)) {
+-  [self handleTap:recognizer withType:@"android" keyType:0xA6];
+-}
+-- (void)handlePageDownTap:(UITapGestureRecognizer*)recognizer API_AVAILABLE(tvos(14.3)) {
+-  [self handleTap:recognizer withType:@"android" keyType:0xA7];
+-}
+-- (UILongPressGestureRecognizer*)createRecognizerFor:(UIPressType)pressType
+-                                              action:(nullable SEL)action {
+-  UILongPressGestureRecognizer* tapGestureRecognizer =
+-      [[UILongPressGestureRecognizer alloc] initWithTarget:self action:action];
+-  tapGestureRecognizer.allowedPressTypes = @[ @(pressType) ];
+-  tapGestureRecognizer.minimumPressDuration = 0.0;
+-  tapGestureRecognizer.delegate = self;
+-  [self.view addGestureRecognizer:tapGestureRecognizer];
+-  return tapGestureRecognizer;
++
++// 派发一次配对的媒体按键按下与抬起，并在短时间窗口内与 UIPressTypePlayPause 去重。
++- (void)sendMediaRemoteCommandTapWithPhysical:(uint64_t)physical
++                                      logical:(uint64_t)logical
++                              dedupePlayPause:(BOOL)dedupePlayPause API_AVAILABLE(tvos(13.4)) {
++  __weak FlutterViewController* weakSelf = self;
++  void (^dispatchBlock)(void) = ^{
++    FlutterViewController* strongSelf = weakSelf;
++    if (!strongSelf || [strongSelf tvosSystemKeyboardOwnsInput]) {
++      return;
++    }
++    if (dedupePlayPause) {
++      NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
++      if (now - strongSelf.lastPlayPausePressTimestamp < 0.25) {
++        return;
++      }
++    }
++    if ([strongSelf sendRemoteKeyEventOfType:kFlutterKeyEventTypeDown
++                                    physical:physical
++                                     logical:logical]) {
++      [strongSelf sendRemoteKeyEventOfType:kFlutterKeyEventTypeUp
++                                  physical:physical
++                                   logical:logical];
++    }
++  };
++  if ([NSThread isMainThread]) {
++    dispatchBlock();
++  } else {
++    dispatch_async(dispatch_get_main_queue(), dispatchBlock);
++  }
+ }
+ 
+ - (void)sendGamepadTouchesWithType:(NSString*)type x:(float)x y:(float)y {
+@@ -1382,63 +1429,134 @@ - (void)setupControllers {  // TODO: dangerous, multiple registrations can happe
+ 
+ - (void)setupWalnutController {
+   MPRemoteCommandCenter* commandCenter = [MPRemoteCommandCenter sharedCommandCenter];
++  __weak FlutterViewController* weakSelf = self;
++
++  // 官方 Flutter PhysicalKeyboardKey / LogicalKeyboardKey 媒体按键映射常量。
++  constexpr uint64_t kMediaPlayPhysical = 0x000c00b0ULL;
++  constexpr uint64_t kMediaPlayLogical = 0x00100000d2fULL;
++  constexpr uint64_t kMediaPausePhysical = 0x000c00b1ULL;
++  constexpr uint64_t kMediaPauseLogical = 0x00100000d2eULL;
++  constexpr uint64_t kMediaFastForwardPhysical = 0x000c00b3ULL;
++  constexpr uint64_t kMediaFastForwardLogical = 0x00100000d2cULL;
++  constexpr uint64_t kMediaRewindPhysical = 0x000c00b4ULL;
++  constexpr uint64_t kMediaRewindLogical = 0x00100000d31ULL;
++  constexpr uint64_t kMediaStopPhysical = 0x000c00b7ULL;
++  constexpr uint64_t kMediaStopLogical = 0x00100000a07ULL;
++  constexpr uint64_t kMediaPlayPausePhysical = 0x000c00cdULL;
++  constexpr uint64_t kMediaPlayPauseLogical = 0x00100000a05ULL;
+ 
+   [commandCenter.seekForwardCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        if (((MPSeekCommandEvent*)event).type == 0) {
+-          [self sendTap:0x5A withType:@"android" ofType:@"keydown"];
+-        } else if (((MPSeekCommandEvent*)event).type == 1) {
+-          [self sendTap:0x5A withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          if (((MPSeekCommandEvent*)event).type == MPSeekCommandEventTypeBeginSeeking) {
++            [strongSelf sendMediaRemoteCommandKeyWithPhysical:kMediaFastForwardPhysical
++                                                      logical:kMediaFastForwardLogical
++                                                         type:kFlutterKeyEventTypeDown];
++          } else if (((MPSeekCommandEvent*)event).type == MPSeekCommandEventTypeEndSeeking) {
++            [strongSelf sendMediaRemoteCommandKeyWithPhysical:kMediaFastForwardPhysical
++                                                      logical:kMediaFastForwardLogical
++                                                         type:kFlutterKeyEventTypeUp];
++          }
+         }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.seekBackwardCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        if (((MPSeekCommandEvent*)event).type == 0) {
+-          [self sendTap:0x59 withType:@"android" ofType:@"keydown"];
+-        } else if (((MPSeekCommandEvent*)event).type == 1) {
+-          [self sendTap:0x59 withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          if (((MPSeekCommandEvent*)event).type == MPSeekCommandEventTypeBeginSeeking) {
++            [strongSelf sendMediaRemoteCommandKeyWithPhysical:kMediaRewindPhysical
++                                                      logical:kMediaRewindLogical
++                                                         type:kFlutterKeyEventTypeDown];
++          } else if (((MPSeekCommandEvent*)event).type == MPSeekCommandEventTypeEndSeeking) {
++            [strongSelf sendMediaRemoteCommandKeyWithPhysical:kMediaRewindPhysical
++                                                      logical:kMediaRewindLogical
++                                                         type:kFlutterKeyEventTypeUp];
++          }
+         }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.playCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        [self sendTap:0x7E withType:@"android" ofType:@"keydown"];
+-        [self sendTap:0x7E withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaPlayPhysical
++                                                    logical:kMediaPlayLogical
++                                            dedupePlayPause:YES];
++        }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.pauseCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        [self sendTap:0x7F withType:@"android" ofType:@"keydown"];
+-        [self sendTap:0x7F withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaPausePhysical
++                                                    logical:kMediaPauseLogical
++                                            dedupePlayPause:YES];
++        }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.stopCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        [self sendTap:0x56 withType:@"android" ofType:@"keydown"];
+-        [self sendTap:0x56 withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaStopPhysical
++                                                    logical:kMediaStopLogical
++                                            dedupePlayPause:NO];
++        }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.togglePlayPauseCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        [self sendTap:0x55 withType:@"android" ofType:@"keydown"];
+-        [self sendTap:0x55 withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaPlayPausePhysical
++                                                    logical:kMediaPlayPauseLogical
++                                            dedupePlayPause:YES];
++        }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+ 
+   [commandCenter.changePlaybackRateCommand
+       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent* event) {
+-        if (((MPChangePlaybackRateCommandEvent*)event).playbackRate > 0) {
+-          [self sendTap:0x5A withType:@"android" ofType:@"keydown"];
+-          [self sendTap:0x5A withType:@"android" ofType:@"keyup"];
+-        } else if (((MPChangePlaybackRateCommandEvent*)event).playbackRate < 0) {
+-          [self sendTap:0x59 withType:@"android" ofType:@"keydown"];
+-          [self sendTap:0x59 withType:@"android" ofType:@"keyup"];
++        FlutterViewController* strongSelf = weakSelf;
++        if (!strongSelf) {
++          return MPRemoteCommandHandlerStatusCommandFailed;
++        }
++        if (@available(tvOS 13.4, *)) {
++          if (((MPChangePlaybackRateCommandEvent*)event).playbackRate > 0) {
++            [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaFastForwardPhysical
++                                                      logical:kMediaFastForwardLogical
++                                              dedupePlayPause:NO];
++          } else if (((MPChangePlaybackRateCommandEvent*)event).playbackRate < 0) {
++            [strongSelf sendMediaRemoteCommandTapWithPhysical:kMediaRewindPhysical
++                                                      logical:kMediaRewindLogical
++                                              dedupePlayPause:NO];
++          }
+         }
+         return MPRemoteCommandHandlerStatusSuccess;
+       }];
+@@ -1496,24 +1614,8 @@ - (void)viewDidLoad {
+ 
+ #if defined(TARGET_OS_TV) && TARGET_OS_TV
+   self.controllerUserInteractionEnabled = YES;
+-  // D-pad arrows, Select, and Menu are synthesized from UIPressesEvent below.
+-  // Avoid registering gesture recognizers or GameController button fallbacks for
+-  // those buttons; competing paths were observed to miss or double-fire on tvOS.
+-  [self createRecognizerFor:UIPressTypePlayPause action:@selector(handlePlayPauseTap:)];
+-
+-#pragma clang diagnostic push
+-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+-
+-  if ([self respondsToSelector:@selector(handlePageUpTap:)]) {
+-    [self createRecognizerFor:UIPressTypePageUp action:@selector(handlePageUpTap:)];
+-  }
+-
+-  if ([self respondsToSelector:@selector(handlePageDownTap:)]) {
+-    [self createRecognizerFor:UIPressTypePageDown action:@selector(handlePageDownTap:)];
+-  }
+-
+-#pragma clang diagnostic pop
+-
++  // 方向键、Select、Menu、Play/Pause 与 PageUp/PageDown 均统一由 UIPressesEvent
++  // 经 tvosRoutePress: 合成为现代 KeyData + 旧 keyevent 派发，不再注册竞争的手势识别器。
+   [self setupControllers];
+   [self setupWalnutController];
+   [[NSNotificationCenter defaultCenter] addObserver:self
+diff --git a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewControllerTvosPressTest.mm b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewControllerTvosPressTest.mm
+index 90d41c40..52a0606b 100644
+--- a/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewControllerTvosPressTest.mm
++++ b/engine/src/flutter/shell/platform/darwin/ios/framework/Source/FlutterViewControllerTvosPressTest.mm
+@@ -21,16 +21,22 @@ typedef NS_ENUM(NSUInteger, FlutterTvosPressRoute) {
+ @interface FlutterViewController (TvosPressTests)
+ @property(nonatomic, assign) BOOL menuPressPassthroughEnabled;
+ @property(nonatomic, assign, getter=isTvosNativeTextInputActive) BOOL tvosNativeTextInputActive;
++@property(nonatomic, assign) NSTimeInterval lastPlayPausePressTimestamp;
+ - (BOOL)synthesizeRemotePressType:(UIPressType)pressType
+                         eventType:(FlutterKeyEventType)type
+                          physical:(uint64_t)physical
+                           logical:(uint64_t)logical API_AVAILABLE(tvos(13.4));
++- (void)sendMediaRemoteCommandTapWithPhysical:(uint64_t)physical
++                                      logical:(uint64_t)logical
++                              dedupePlayPause:(BOOL)dedupePlayPause API_AVAILABLE(tvos(13.4));
+ - (FlutterTvosPressRoute)tvosRoutePress:(UIPress*)press API_AVAILABLE(tvos(13.4));
+ @end
+ 
+ @interface FlutterTvosPressEngineMock : FlutterEngine
+ @property(nonatomic, strong) NSMutableArray<NSNumber*>* sentKeyEventTypes;
+ @property(nonatomic, strong) NSMutableArray<NSNumber*>* sentKeyEventSynthesized;
++@property(nonatomic, strong) NSMutableArray<NSNumber*>* sentKeyEventPhysicals;
++@property(nonatomic, strong) NSMutableArray<NSNumber*>* sentKeyEventLogicals;
+ @end
+ 
+ @implementation FlutterTvosPressEngineMock
+@@ -41,9 +47,13 @@ - (void)sendKeyEvent:(const FlutterKeyEvent&)event
+   if (!self.sentKeyEventTypes) {
+     self.sentKeyEventTypes = [NSMutableArray array];
+     self.sentKeyEventSynthesized = [NSMutableArray array];
++    self.sentKeyEventPhysicals = [NSMutableArray array];
++    self.sentKeyEventLogicals = [NSMutableArray array];
+   }
+   [self.sentKeyEventTypes addObject:@(event.type)];
+   [self.sentKeyEventSynthesized addObject:@(event.synthesized)];
++  [self.sentKeyEventPhysicals addObject:@(event.physical)];
++  [self.sentKeyEventLogicals addObject:@(event.logical)];
+   if (callback) {
+     callback(true, userData);
+   }
+@@ -267,6 +277,56 @@ - (void)testEditingSessionWithoutPresentedKeyboardRoutesPressesToEngine API_AVAI
+                         (@[ @(kFlutterKeyEventTypeDown), @(kFlutterKeyEventTypeUp) ]));
+ }
+ 
++// 校验 Siri Remote 物理 Play/Pause 按键经 KeyData 管线发出 mediaPlayPause，并在键盘弹出时让位给系统。
++- (void)testPlayPauseRoutesThroughKeyDataAndDefersToSystemKeyboard API_AVAILABLE(tvos(13.4)) {
++  FlutterTvosPressEngineMock* engine = [[FlutterTvosPressEngineMock alloc] init];
++  FlutterViewController* viewController = [[FlutterViewController alloc] initWithEngine:engine
++                                                                                nibName:nil
++                                                                                 bundle:nil];
++  constexpr uint64_t kMediaPlayPausePhysical = 0x000c00cdULL;
++  constexpr uint64_t kMediaPlayPauseLogical = 0x00100000a05ULL;
++
++  XCTAssertEqual(
++      [viewController tvosRoutePress:RemotePress(UIPressTypePlayPause, UIPressPhaseBegan)],
++      FlutterTvosPressRouteEngine);
++  XCTAssertEqual(
++      [viewController tvosRoutePress:RemotePress(UIPressTypePlayPause, UIPressPhaseEnded)],
++      FlutterTvosPressRouteEngine);
++  XCTAssertEqualObjects(engine.sentKeyEventTypes,
++                        (@[ @(kFlutterKeyEventTypeDown), @(kFlutterKeyEventTypeUp) ]));
++  XCTAssertEqualObjects(engine.sentKeyEventPhysicals,
++                        (@[ @(kMediaPlayPausePhysical), @(kMediaPlayPausePhysical) ]));
++  XCTAssertEqualObjects(engine.sentKeyEventLogicals,
++                        (@[ @(kMediaPlayPauseLogical), @(kMediaPlayPauseLogical) ]));
++
++  // 刚触发过 UIPressTypePlayPause 后 250ms 内，MPRemoteCommandCenter 回调应自动去重。
++  [viewController sendMediaRemoteCommandTapWithPhysical:kMediaPlayPausePhysical
++                                                logical:kMediaPlayPauseLogical
++                                        dedupePlayPause:YES];
++  XCTAssertEqual(engine.sentKeyEventTypes.count, 2u);
++
++  // 超出防抖窗口后，外部 MPRemoteCommandCenter 的 mediaPlay/mediaPause 应正常派发。
++  viewController.lastPlayPausePressTimestamp = 0;
++  constexpr uint64_t kMediaPlayPhysical = 0x000c00b0ULL;
++  constexpr uint64_t kMediaPlayLogical = 0x00100000d2fULL;
++  [viewController sendMediaRemoteCommandTapWithPhysical:kMediaPlayPhysical
++                                                logical:kMediaPlayLogical
++                                        dedupePlayPause:YES];
++  XCTAssertEqual(engine.sentKeyEventTypes.count, 4u);
++  XCTAssertEqualObjects(engine.sentKeyEventLogicals[2], @(kMediaPlayLogical));
++
++  id keyboardStub = StubPresentedKeyboard(viewController);
++  viewController.tvosNativeTextInputActive = YES;
++  XCTAssertEqual(
++      [viewController tvosRoutePress:RemotePress(UIPressTypePlayPause, UIPressPhaseBegan)],
++      FlutterTvosPressRouteSystem);
++  XCTAssertEqual(
++      [viewController tvosRoutePress:RemotePress(UIPressTypePlayPause, UIPressPhaseEnded)],
++      FlutterTvosPressRouteSystem);
++  XCTAssertEqual(engine.sentKeyEventTypes.count, 4u);
++  [keyboardStub stopMocking];
++}
++
+ @end
+ 
+ #endif
